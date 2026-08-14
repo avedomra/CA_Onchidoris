@@ -1,0 +1,490 @@
+---
+title: "DESeq2 differential expression analysis: Onchidoris"
+author: "Anna Korolyova, Maria Domracheva"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.path = "figures/"
+)
+dir.create("figures", showWarnings = FALSE)
+```
+
+# Libraries
+
+```{r libraries}
+library(DESeq2)
+library(tximport)
+library(readr)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(purrr)
+library(ggplot2)
+library(ggrepel)
+library(gplots)
+library(pheatmap)
+library(EnhancedVolcano)
+library(VennDiagram)
+library(ggVennDiagram)
+library(matrixStats)
+library(grid)
+```
+
+# Helper functions for saving plots (PNG + SVG, >= 300 dpi)
+
+```{r save-helpers}
+# For ggplot objects
+save_gg <- function(plot, name, width = 8, height = 6) {
+  ggsave(file.path("figures", paste0(name, ".png")), plot, width = width, height = height, dpi = 300)
+  ggsave(file.path("figures", paste0(name, ".svg")), plot, width = width, height = height, dpi = 300)
+}
+
+# For base R / grid graphics other than pheatmap (plotMA, heatmap.3):
+# draw_fun is a zero-argument function containing the plotting code. It
+# is called once for inline display in the report, then once per output
+# device.
+save_base <- function(draw_fun, name, width = 8, height = 6) {
+  draw_fun()
+  png(file.path("figures", paste0(name, ".png")), width = width, height = height, units = "in", res = 600)
+  draw_fun()
+  dev.off()
+  svg(file.path("figures", paste0(name, ".svg")), width = width, height = height)
+  draw_fun()
+  dev.off()
+}
+
+# For pheatmap objects specifically: compute once (silent = TRUE), then
+# redraw the resulting $gtable via grid.draw() for display and for each
+# output device. Calling pheatmap() itself repeatedly inside a nested
+# function did not render correctly on non-interactive devices.
+save_pheatmap <- function(p, name, width = 8, height = 6) {
+  grid::grid.newpage()
+  grid::grid.draw(p$gtable)
+
+  png(file.path("figures", paste0(name, ".png")), width = width, height = height, units = "in", res = 600)
+  grid::grid.newpage()
+  grid::grid.draw(p$gtable)
+  dev.off()
+
+  svg(file.path("figures", paste0(name, ".svg")), width = width, height = height)
+  grid::grid.newpage()
+  grid::grid.draw(p$gtable)
+  dev.off()
+}
+```
+
+# Sample metadata
+
+```{r sample-metadata}
+samples <- read.table(
+  file.path("data", "trinity_samples_pathless.tsv"),
+  header = FALSE, sep = "\t",
+  col.names = c("condition", "replicate", "batch")
+)
+
+# Exclude size2_rep1 and size1_rep2
+samples <- samples[!(samples$replicate %in% c("size2_rep1", "size1_rep2")), ]
+
+samples$condition <- factor(samples$condition, levels = c("size1", "size2", "size3"))
+samples$batch <- factor(samples$batch)
+rownames(samples) <- samples$replicate
+
+samples
+table(samples$condition, samples$batch)
+```
+
+# Import RSEM quantifications with tximport
+
+```{r tximport-setup}
+files <- file.path("data", "rsem_res", samples$replicate, "RSEM.isoforms.results")
+names(files) <- samples$replicate
+stopifnot(all(file.exists(files)))
+
+tx2gene <- read.csv(
+  file.path("data", "assembly.0.95_decont.fasta.gene_trans_map"),
+  header = FALSE, sep = "\t"
+)
+# gene_trans_map from Trinity is (gene_id, transcript_id); tximport expects (TXNAME, GENEID)
+tx2gene <- tx2gene[, c(2, 1)]
+colnames(tx2gene) <- c("Trans_ID", "Gene_ID")
+```
+
+```{r tximport-run}
+txi_genes <- tximport(files, type = "rsem", tx2gene = tx2gene)
+```
+
+# Build DESeq2 dataset and filter low-expression genes
+
+```{r build-dds}
+ddsTxi <- DESeqDataSetFromTximport(txi_genes, colData = samples, design = ~batch + condition)
+
+# smallest group size is 2 (size1 and size2 both have 2 replicates)
+smallestGroupSize <- min(table(samples$condition))
+keep <- rowSums(counts(ddsTxi) >= 10) >= smallestGroupSize
+dds <- ddsTxi[keep, ]
+
+rm(ddsTxi, keep)
+gc()
+```
+
+# Differential expression: Wald test
+
+```{r run-deseq}
+dds <- DESeq(dds)
+resultsNames(dds)
+```
+
+# Variance-stabilizing transformation (blind, for QC/visualization)
+
+```{r vst}
+vsd <- vst(dds, blind = TRUE)
+
+# Batch-corrected version for visualization only - does not affect the statistical test, which already accounts for batch via the ~batch + condition design used above.
+vsd_bc <- vsd
+assay(vsd_bc) <- limma::removeBatchEffect(assay(vsd_bc), batch = vsd_bc$batch, group = vsd_bc$condition)
+```
+
+# PCA
+
+```{r pca-raw, fig.width=7, fig.height=6}
+p_pca_raw <- plotPCA(vsd, intgroup = "condition", ntop = 1000) +
+  geom_text_repel(aes(label = vsd$replicate)) +
+  ggtitle("PCA (uncorrected)")
+
+save_gg(p_pca_raw, "pca_uncorrected")
+p_pca_raw
+```
+
+```{r pca-batch-corrected, fig.width=7, fig.height=6}
+p_pca_bc <- plotPCA(vsd_bc, intgroup = "condition", ntop = 1000) +
+  geom_text_repel(aes(label = vsd_bc$replicate)) +
+  ggtitle("PCA (batch effect removed)")
+
+save_gg(p_pca_bc, "pca_batch_corrected")
+p_pca_bc
+```
+
+# Sample distance heatmap, top-1000 variable genes (batch-corrected)
+
+```{r sample-distance-heatmap}
+ntop <- 1000
+row_vars <- rowVars(assay(vsd_bc))
+top_genes <- order(row_vars, decreasing = TRUE)[1:ntop]
+
+sampleDists_top <- dist(t(assay(vsd_bc)[top_genes, ]))
+sampleDistMatrix_top <- as.matrix(sampleDists_top)
+rownames(sampleDistMatrix_top) <- vsd_bc$replicate
+colnames(sampleDistMatrix_top) <- NULL
+
+p_sample_dist <- pheatmap(
+  sampleDistMatrix_top,
+  clustering_distance_rows = sampleDists_top,
+  cluster_cols = FALSE,
+  color = colorRampPalette(c("yellow", "darkblue"))(500),
+  main = paste("Sample distance matrix (top", ntop, "variable genes)"),
+  silent = TRUE
+)
+
+save_pheatmap(p_sample_dist, "sample_distance")
+```
+
+# Pairwise results (Wald test) + LFC shrinkage
+
+```{r pairwise-results}
+res_size1_size2 <- results(dds, contrast = c("condition", "size1", "size2"))
+res_size1_size3 <- results(dds, contrast = c("condition", "size1", "size3"))
+res_size2_size3 <- results(dds, contrast = c("condition", "size2", "size3"))
+
+res_size1_size2_LFC <- lfcShrink(dds, type = "ashr", res = res_size1_size2)
+res_size1_size3_LFC <- lfcShrink(dds, type = "ashr", res = res_size1_size3)
+res_size2_size3_LFC <- lfcShrink(dds, type = "ashr", res = res_size2_size3)
+```
+
+# Filter significant genes and build the combined DE gene list
+
+```{r filter-significant}
+padj_threshold <- 0.05
+
+filter_results <- function(res) {
+  res$padj[is.na(res$padj)] <- 1
+  as.data.frame(res) %>% filter(padj <= padj_threshold)
+}
+
+size1_size2_filtered <- filter_results(res_size1_size2_LFC)
+size1_size3_filtered <- filter_results(res_size1_size3_LFC)
+size2_size3_filtered <- filter_results(res_size2_size3_LFC)
+
+DE_names_LFC <- unique(c(
+  row.names(size1_size2_filtered),
+  row.names(size1_size3_filtered),
+  row.names(size2_size3_filtered)
+))
+
+length(DE_names_LFC)
+```
+
+# MA plots
+
+```{r ma-plots, fig.width=6, fig.height=5}
+draw_ma <- function(res, title) {
+  function() plotMA(res, ylim = c(-10, 10), main = title)
+}
+
+save_base(draw_ma(res_size1_size2_LFC, "size1 vs size2"), "MA_size1_vs_size2")
+save_base(draw_ma(res_size1_size3_LFC, "size1 vs size3"), "MA_size1_vs_size3")
+save_base(draw_ma(res_size2_size3_LFC, "size2 vs size3"), "MA_size2_vs_size3")
+```
+
+# Venn diagrams of up/down-regulated genes per condition
+
+```{r venn-prep}
+padj_threshold_venn <- 0.05
+log2FC_venn <- 0
+
+up_in <- function(res, level_a_higher) {
+  res <- as.data.frame(res)
+  if (level_a_higher) {
+    row.names(res[which(res$padj <= padj_threshold_venn & res$log2FoldChange > log2FC_venn), ])
+  } else {
+    row.names(res[which(res$padj <= padj_threshold_venn & res$log2FoldChange < -log2FC_venn), ])
+  }
+}
+
+size1_up   <- unique(c(up_in(res_size1_size2_LFC, TRUE),  up_in(res_size1_size3_LFC, TRUE)))
+size1_down <- unique(c(up_in(res_size1_size2_LFC, FALSE), up_in(res_size1_size3_LFC, FALSE)))
+size2_up   <- unique(c(up_in(res_size1_size2_LFC, FALSE), up_in(res_size2_size3_LFC, TRUE)))
+size2_down <- unique(c(up_in(res_size1_size2_LFC, TRUE),  up_in(res_size2_size3_LFC, FALSE)))
+size3_up   <- unique(c(up_in(res_size1_size3_LFC, FALSE), up_in(res_size2_size3_LFC, FALSE)))
+size3_down <- unique(c(up_in(res_size1_size3_LFC, TRUE),  up_in(res_size2_size3_LFC, TRUE)))
+```
+
+```{r venn-up, fig.width=6, fig.height=6}
+venn_up <- ggVennDiagram(
+  list("size1" = size1_up, "size2" = size2_up, "size3" = size3_up),
+  label_alpha = 0, lwd = 0.8, lty = 1, label = "count"
+) +
+  scale_fill_gradient(low = "#F4FAFE", high = "#4bb85c", name = "Upregulated genes")
+
+save_gg(venn_up, "venn_upregulated")
+venn_up
+```
+
+```{r venn-down, fig.width=6, fig.height=6}
+venn_down <- ggVennDiagram(
+  list("size1" = size1_down, "size2" = size2_down, "size3" = size3_down),
+  label_alpha = 0, color = "black", lwd = 0.8, lty = 1, label = "count"
+) +
+  scale_fill_gradient(low = "#F4FAFE", high = "#e05d4f", name = "Downregulated genes")
+
+save_gg(venn_down, "venn_downregulated")
+venn_down
+```
+
+# Volcano plots
+
+```{r volcano-size1-vs-size2, fig.width=8, fig.height=8}
+v1 <- EnhancedVolcano(
+  res_size1_size2_LFC,
+  lab = rownames(res_size1_size2_LFC),
+  selectLab = DE_names_LFC,
+  x = "log2FoldChange",
+  y = "pvalue",
+  title = "size1 vs size2",
+  pCutoff = 10e-05,
+  FCcutoff = 1,
+  pointSize = 0.5,
+  labSize = 2.0,
+  colAlpha = 0.8
+)
+
+save_gg(v1, "volcano_size1_vs_size2")
+v1
+```
+
+```{r volcano-size1-vs-size3, fig.width=8, fig.height=8}
+v2 <- EnhancedVolcano(
+  res_size1_size3_LFC,
+  lab = rownames(res_size1_size3_LFC),
+  selectLab = DE_names_LFC,
+  x = "log2FoldChange",
+  y = "pvalue",
+  title = "size1 vs size3",
+  pCutoff = 10e-05,
+  FCcutoff = 1,
+  pointSize = 0.5,
+  labSize = 2.0,
+  colAlpha = 0.8
+)
+
+save_gg(v2, "volcano_size1_vs_size3")
+v2
+```
+
+```{r volcano-size2-vs-size3, fig.width=8, fig.height=8}
+v3 <- EnhancedVolcano(
+  res_size2_size3_LFC,
+  lab = rownames(res_size2_size3_LFC),
+  selectLab = DE_names_LFC,
+  x = "log2FoldChange",
+  y = "pvalue",
+  title = "size2 vs size3",
+  pCutoff = 10e-05,
+  FCcutoff = 1,
+  pointSize = 0.5,
+  labSize = 2.0,
+  colAlpha = 0.8
+)
+
+save_gg(v3, "volcano_size2_vs_size3")
+v3
+```
+
+# Heatmap and hierarchical clustering of DE genes
+
+```{r source-heatmap3}
+source(file.path("data", "heatmap.3.R"))
+```
+
+```{r de-heatmap-data-prep}
+myheatcol <- colorpanel(75, "magenta", "black", "yellow")
+
+data_de <- assay(vsd_bc)
+data_red <- as.matrix(data_de)[row.names(data_de) %in% DE_names_LFC, ]
+data_red <- t(scale(t(data_red), scale = FALSE))
+
+sample_dist <- dist(t(data_red), method = "euclidean")
+hc_samples <- hclust(sample_dist, method = "complete")
+
+gene_dist <- dist(data_red, method = "euclidean")
+hc_genes <- hclust(gene_dist, method = "ward.D2")
+
+heatmap_data <- data_red
+```
+
+```{r de-heatmap-plot, fig.width=10, fig.height=15}
+clusters <- cutree(hc_genes, k = 8)
+partition_colors <- rainbow(length(unique(clusters)), start = 0.4, end = 0.95)
+gene_colors <- as.matrix(partition_colors[clusters])
+
+draw_de_heatmap <- function() {
+  heatmap.3(
+    heatmap_data, dendrogram = "both",
+    Rowv = as.dendrogram(hc_genes), Colv = as.dendrogram(hc_samples),
+    col = myheatcol, scale = "none", density.info = "none", trace = "none",
+    key = TRUE, keysize = 1.2, cexCol = 1, margins = c(7, 7), cex.main = 0.75,
+    breaks = seq(-4, 4, length.out = 76),
+    RowSideColors = gene_colors,
+    main = "DEG expression heatmap\nClusters arranged top to bottom"
+  )
+}
+
+save_base(draw_de_heatmap, "heatmap_DE_genes_clustered", width = 10, height = 15)
+```
+
+# Genes of interest: expression pattern heatmap (batch-corrected, TPM overlay)
+
+```{r goi-heatmap, fig.width=7, fig.height=6}
+genes_of_interest <- scan(file.path("data", "CA_list_new_assembly.id"), character(), quote = "", sep = "\n")
+genes_of_interest <- genes_of_interest[genes_of_interest %in% rownames(dds)]
+
+primer_genes <- c("Omu_10206_c0_g1", "Omu_17521_c0_g1", "Omu_46669_c0_g1")
+genes_of_interest <- c(primer_genes, setdiff(genes_of_interest, primer_genes))
+
+goi_matrix <- assay(vsd_bc)[genes_of_interest, , drop = FALSE]
+goi_matrix_centered <- t(scale(t(goi_matrix), scale = FALSE))
+
+tpm_matrix <- txi_genes$abundance[genes_of_interest, colnames(goi_matrix_centered), drop = FALSE]
+tpm_labels <- matrix(sprintf("%.0f", tpm_matrix), nrow = nrow(tpm_matrix), dimnames = dimnames(tpm_matrix))
+
+heatmap_title <- "Genes of interest: expression pattern (batch effect removed for display)\nColor = centered vst, Numbers = TPM"
+
+p_goi_heatmap <- pheatmap(
+  goi_matrix_centered,
+  display_numbers = tpm_labels,
+  number_color = "black",
+  fontsize_number = 8,
+  show_rownames = TRUE,
+  cluster_rows = FALSE,
+  cluster_cols = TRUE,
+  main = heatmap_title,
+  silent = TRUE
+)
+
+# Bold the row labels for genes with primers - find the text grob by its
+# label content (more robust across pheatmap versions than grob name)
+grob_labels <- lapply(p_goi_heatmap$gtable$grobs, function(g) g$label)
+rn_idx <- which(sapply(grob_labels, function(l) !is.null(l) && all(genes_of_interest %in% l)))
+
+rn_grob <- p_goi_heatmap$gtable$grobs[[rn_idx]]
+rn_grob$gp$fontface <- ifelse(rn_grob$label %in% primer_genes, "bold", "plain")
+p_goi_heatmap$gtable$grobs[[rn_idx]] <- rn_grob
+
+# Left-align the main title
+title_idx <- which(sapply(grob_labels, function(l) !is.null(l) && length(l) == 1 && l == heatmap_title))
+title_grob <- p_goi_heatmap$gtable$grobs[[title_idx]]
+title_grob$x <- unit(0, "npc")
+title_grob$hjust <- 0
+p_goi_heatmap$gtable$grobs[[title_idx]] <- title_grob
+
+save_pheatmap(p_goi_heatmap, "genes_of_interest_heatmap")
+```
+
+# Genes of interest: dot plot (effect size and significance)
+
+```{r goi-dotplot, fig.width=8, fig.height=6}
+build_contrast_df <- function(res, contrast_name) {
+  res <- as.data.frame(res)[genes_of_interest, c("log2FoldChange", "padj")]
+  res$padj[is.na(res$padj)] <- 1
+  res$gene <- genes_of_interest
+  res$contrast <- contrast_name
+  res
+}
+
+dotplot_df <- bind_rows(
+  build_contrast_df(res_size1_size2_LFC, "size1 vs size2"),
+  build_contrast_df(res_size1_size3_LFC, "size1 vs size3"),
+  build_contrast_df(res_size2_size3_LFC, "size2 vs size3")
+)
+
+dotplot_df$neg_log10_padj <- pmin(-log10(dotplot_df$padj + 1e-10), 10)
+dotplot_df$significant <- dotplot_df$padj < 0.05
+dotplot_df$gene <- factor(dotplot_df$gene, levels = rev(genes_of_interest))
+
+# Plotmath expressions: bold() for genes with primers, plain otherwise -
+# ggplot2 renders a list of expressions as axis labels natively, no
+# extra package needed
+gene_label_exprs <- lapply(rev(genes_of_interest), function(g) {
+  if (g %in% primer_genes) bquote(bold(.(g))) else bquote(.(g))
+})
+
+p_dot_goi <- ggplot(dotplot_df, aes(x = contrast, y = gene, size = neg_log10_padj, color = log2FoldChange)) +
+  geom_point(alpha = 0.85) +
+  geom_point(data = filter(dotplot_df, significant),
+             aes(size = neg_log10_padj),
+             shape = 21, color = "black", fill = NA, stroke = 1) +
+  scale_color_gradient2(low = "#2c7bb6", mid = "white", high = "#d7191c",
+                        midpoint = 0, name = "log2FC") +
+  scale_size_continuous(name   = expression(-log[10](padj)),
+                        range  = c(2, 10),
+                        breaks = c(0, 2, 4, 6, 8, 10),
+                        labels = c("0", "2", "4", "6", "8", "\u226510")) +
+  scale_y_discrete(labels = gene_label_exprs) +
+  theme_minimal() +
+  labs(title = "Genes of interest: effect size and significance per contrast", x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(size = 9),
+        axis.text.y = element_text(size = 9))
+
+save_gg(p_dot_goi, "genes_of_interest_dotplot")
+p_dot_goi
+```
