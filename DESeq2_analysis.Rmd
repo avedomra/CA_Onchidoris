@@ -1,13 +1,13 @@
 ---
 title: "DESeq2 differential expression analysis: Onchidoris"
-author: "Anna Korolyova, Maria Domracheva"
+author: "Maria Domracheva, Anna Korolyova"
 date: "`r Sys.Date()`"
 output:
   html_document:
     toc: true
     toc_float: true
     number_sections: true
-    code_folding: hide
+    code_folding: show
 ---
 
 ```{r setup, include=FALSE}
@@ -41,7 +41,7 @@ library(matrixStats)
 library(grid)
 ```
 
-# Helper functions for saving plots (PNG + SVG, >= 300 dpi)
+# Helper functions for saving plots
 
 ```{r save-helpers}
 # For ggplot objects
@@ -50,10 +50,8 @@ save_gg <- function(plot, name, width = 8, height = 6) {
   ggsave(file.path("figures", paste0(name, ".svg")), plot, width = width, height = height, dpi = 300)
 }
 
-# For base R / grid graphics other than pheatmap (plotMA, heatmap.3):
-# draw_fun is a zero-argument function containing the plotting code. It
-# is called once for inline display in the report, then once per output
-# device.
+# For base R / grid graphics other than pheatmap (plotMA, heatmap.3): draw_fun is a zero-argument function containing the plotting code. 
+# It is called once for inline display in the report, then once per output device.
 save_base <- function(draw_fun, name, width = 8, height = 6) {
   draw_fun()
   png(file.path("figures", paste0(name, ".png")), width = width, height = height, units = "in", res = 600)
@@ -64,10 +62,8 @@ save_base <- function(draw_fun, name, width = 8, height = 6) {
   dev.off()
 }
 
-# For pheatmap objects specifically: compute once (silent = TRUE), then
-# redraw the resulting $gtable via grid.draw() for display and for each
-# output device. Calling pheatmap() itself repeatedly inside a nested
-# function did not render correctly on non-interactive devices.
+# For pheatmap objects specifically: compute once (silent = TRUE), then redraw the resulting $gtable via grid.draw() for display and for each output device. 
+# Calling pheatmap() itself repeatedly inside a nested function did not render correctly on non-interactive devices.
 save_pheatmap <- function(p, name, width = 8, height = 6) {
   grid::grid.newpage()
   grid::grid.draw(p$gtable)
@@ -124,6 +120,57 @@ colnames(tx2gene) <- c("Trans_ID", "Gene_ID")
 txi_genes <- tximport(files, type = "rsem", tx2gene = tx2gene)
 ```
 
+# Merge redundant gene IDs with identical sequences
+
+`Omu_46669_c0_g1` and `Omu_17521_c0_g1` correspond to identical amino
+acid sequences (likely the same locus split into two separate Trinity
+"gene" IDs) and are merged into a single gene entry before building the
+DESeqDataSet, so downstream statistics treat them as one gene rather
+than splitting the true signal between two redundant IDs. Counts are
+summed; effective length is a count-weighted average across the merged
+IDs for each sample (the same weighting principle `tximport` itself
+uses when aggregating isoform lengths to the gene level).
+
+```{r merge-duplicate-genes}
+merge_gene_id <- "Omu_17521_46669_merged"
+genes_to_merge <- c("Omu_17521_c0_g1", "Omu_46669_c0_g1")
+
+merge_txi_genes <- function(txi, ids, new_id) {
+  stopifnot(all(ids %in% rownames(txi$counts)))
+
+  counts_sub    <- txi$counts[ids, , drop = FALSE]
+  abundance_sub <- txi$abundance[ids, , drop = FALSE]
+  length_sub    <- txi$length[ids, , drop = FALSE]
+
+  merged_counts    <- colSums(counts_sub)
+  merged_abundance <- colSums(abundance_sub)
+  merged_length <- ifelse(
+    merged_counts > 0,
+    colSums(counts_sub * length_sub) / merged_counts,
+    colMeans(length_sub)
+  )
+
+  keep_ids <- setdiff(rownames(txi$counts), ids)
+
+  txi$counts <- rbind(
+    txi$counts[keep_ids, , drop = FALSE],
+    matrix(merged_counts, nrow = 1, dimnames = list(new_id, colnames(txi$counts)))
+  )
+  txi$abundance <- rbind(
+    txi$abundance[keep_ids, , drop = FALSE],
+    matrix(merged_abundance, nrow = 1, dimnames = list(new_id, colnames(txi$abundance)))
+  )
+  txi$length <- rbind(
+    txi$length[keep_ids, , drop = FALSE],
+    matrix(merged_length, nrow = 1, dimnames = list(new_id, colnames(txi$length)))
+  )
+
+  txi
+}
+
+txi_genes <- merge_txi_genes(txi_genes, genes_to_merge, merge_gene_id)
+```
+
 # Build DESeq2 dataset and filter low-expression genes
 
 ```{r build-dds}
@@ -150,7 +197,6 @@ resultsNames(dds)
 ```{r vst}
 vsd <- vst(dds, blind = TRUE)
 
-# Batch-corrected version for visualization only - does not affect the statistical test, which already accounts for batch via the ~batch + condition design used above.
 vsd_bc <- vsd
 assay(vsd_bc) <- limma::removeBatchEffect(assay(vsd_bc), batch = vsd_bc$batch, group = vsd_bc$condition)
 ```
@@ -396,9 +442,19 @@ save_base(draw_de_heatmap, "heatmap_DE_genes_clustered", width = 10, height = 15
 
 ```{r goi-heatmap, fig.width=7, fig.height=6}
 genes_of_interest <- scan(file.path("data", "CA_list_new_assembly.id"), character(), quote = "", sep = "\n")
+
+# Excluded: amino acid sequences lack a complete ORF
+no_orf_genes <- c("Omu_130733_c0_g1", "Omu_16562_c0_g1")
+genes_of_interest <- setdiff(genes_of_interest, no_orf_genes)
+
+# The two original IDs are now merged into a single gene (see "Merge
+# redundant gene IDs" above) - replace both with the merged ID
+genes_of_interest <- setdiff(genes_of_interest, genes_to_merge)
+genes_of_interest <- c(genes_of_interest, merge_gene_id)
+
 genes_of_interest <- genes_of_interest[genes_of_interest %in% rownames(dds)]
 
-primer_genes <- c("Omu_10206_c0_g1", "Omu_17521_c0_g1", "Omu_46669_c0_g1")
+primer_genes <- c("Omu_10206_c0_g1", merge_gene_id)
 genes_of_interest <- c(primer_genes, setdiff(genes_of_interest, primer_genes))
 
 goi_matrix <- assay(vsd_bc)[genes_of_interest, , drop = FALSE]
@@ -421,8 +477,6 @@ p_goi_heatmap <- pheatmap(
   silent = TRUE
 )
 
-# Bold the row labels for genes with primers - find the text grob by its
-# label content (more robust across pheatmap versions than grob name)
 grob_labels <- lapply(p_goi_heatmap$gtable$grobs, function(g) g$label)
 rn_idx <- which(sapply(grob_labels, function(l) !is.null(l) && all(genes_of_interest %in% l)))
 
@@ -461,9 +515,6 @@ dotplot_df$neg_log10_padj <- pmin(-log10(dotplot_df$padj + 1e-10), 10)
 dotplot_df$significant <- dotplot_df$padj < 0.05
 dotplot_df$gene <- factor(dotplot_df$gene, levels = rev(genes_of_interest))
 
-# Plotmath expressions: bold() for genes with primers, plain otherwise -
-# ggplot2 renders a list of expressions as axis labels natively, no
-# extra package needed
 gene_label_exprs <- lapply(rev(genes_of_interest), function(g) {
   if (g %in% primer_genes) bquote(bold(.(g))) else bquote(.(g))
 })
