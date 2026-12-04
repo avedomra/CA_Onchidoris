@@ -539,3 +539,7 @@ p_dot_goi <- ggplot(dotplot_df, aes(x = contrast, y = gene, size = neg_log10_pad
 save_gg(p_dot_goi, "genes_of_interest_dotplot")
 p_dot_goi
 ```
+
+```
+sessionInfo()
+```
